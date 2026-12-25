@@ -1,0 +1,7 @@
+# Cloudflare Pages 缓存策略（GitHub Pages 会忽略此文件，无影响）
+/images/*
+  Cache-Control: public, max-age=2592000, immutable
+/assets/*
+  Cache-Control: public, max-age=86400
+/data/*
+  Cache-Control: public, max-age=3600
