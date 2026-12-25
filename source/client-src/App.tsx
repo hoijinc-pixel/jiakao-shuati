@@ -18,7 +18,13 @@ import {
   Trophy,
   X,
 } from "lucide-react";
-import { api, type Home, type Question } from "./api";
+import { api, type ExamResult, type Home, type Question } from "./api";
+import {
+  examGrade,
+  examLiveStats,
+  examRules,
+  formatDuration,
+} from "./examLogic";
 
 type QueueMode = "highfreq" | "order" | "random" | "wrong" | "topic" | "exam";
 
@@ -39,6 +45,7 @@ export function App() {
   const [view, setView] = useState<"home" | "practice" | "exam" | "wrong">("home");
   const [queue, setQueue] = useState<QueueState | null>(null);
   const [examIds, setExamIds] = useState<string[]>([]);
+  const [examRun, setExamRun] = useState(0);
   const [notice, setNotice] = useState("");
 
   const home = useQuery({ queryKey: ["home"], queryFn: () => api.getHome({}) });
@@ -65,6 +72,7 @@ export function App() {
       setNotice("");
       if (res.mode === "exam") {
         setExamIds(res.ids);
+        setExamRun((n) => n + 1);
         setView("exam");
       } else {
         setQueue({ ids: res.ids, mode: res.mode, label: res.label, startIndex: 0 });
@@ -107,11 +115,15 @@ export function App() {
         )}
         {view === "exam" && (
           <ExamView
+            key={examRun}
             subject={subject}
             ids={examIds}
             onExit={() => setView("home")}
             onReview={(ids) => openQueue(ids, "模拟考试错题复盘")}
             onRetry={() => startQueue.mutate({ mode: "exam", label: "模拟考试" })}
+            onTopicPractice={(topic) =>
+              startQueue.mutate({ mode: "topic", label: `${subjectName(subject)} · ${topic}`, topic })
+            }
           />
         )}
         {view === "wrong" && (
@@ -275,7 +287,7 @@ function HomeView(props: {
             <ModeCard
               icon={<Timer size={22} />}
               title="模拟考试"
-              desc={subject === 1 ? "100 题 · 45 分钟 · 90 分合格" : "50 题 · 30 分钟 · 90 分合格"}
+              desc={subject === 1 ? "100 题 · 45 分钟 · 每题 1 分 · 满分 100 · 90 分合格" : "50 题 · 30 分钟 · 每题 2 分 · 满分 100 · 90 分合格"}
               onClick={() => props.onStart("exam", "模拟考试")}
             />
             <ModeCard
@@ -331,14 +343,33 @@ function HomeView(props: {
             )}
             {home.recentExams.length > 0 && (
               <div className="mt-4 border-t border-[var(--border)] pt-3">
-                <p className="text-sm font-bold">最近模拟</p>
+                <p className="text-sm font-bold">模拟考试成绩</p>
+                {home.examBest.length > 0 && (
+                  <div className="mt-2 flex flex-wrap gap-2">
+                    {home.examBest.map((b) => (
+                      <span
+                        key={b.subject}
+                        className="tnum rounded-full bg-[var(--yellow-bg)] px-3 py-1 text-sm font-bold text-[var(--yellow)]"
+                      >
+                        {subjectName(b.subject)}最高 {b.best} 分 · 已考 {b.count} 套
+                      </span>
+                    ))}
+                  </div>
+                )}
                 <div className="mt-2 flex flex-wrap gap-2">
                   {home.recentExams.map((e, i) => (
                     <span
                       key={i}
                       className="tnum rounded-full bg-[var(--surface2)] px-3 py-1 text-sm"
                     >
-                      {subjectName(e.subject)} {e.score} 分{e.score >= 90 ? " ✓" : ""}
+                      {subjectName(e.subject)} {e.score} 分 · 错 {e.wrong} 道
+                      {e.score >= examRules(e.subject).passScore ? " ✓合格" : ""}
+                      <span className="ml-1 text-xs text-[var(--dim)]">
+                        {new Date(e.createdAt).toLocaleDateString("zh-CN", {
+                          month: "numeric",
+                          day: "numeric",
+                        })}
+                      </span>
                     </span>
                   ))}
                 </div>
@@ -661,19 +692,16 @@ function PracticeView(props: {
           </p>
           <div className="mt-3 rounded-xl bg-[var(--yellow-bg)] px-4 py-3">
             <p className="flex items-center gap-1.5 font-black text-[var(--yellow)]">
-              <Lightbulb size={18} /> 通俗解析 · 记忆口诀
+              <Lightbulb size={18} /> 解析：为什么选这个答案
             </p>
-            <p className="mt-1 font-medium leading-relaxed">{q.mnemonic}</p>
-            {q.topicTip && (
-              <p className="mt-1.5 text-sm leading-relaxed text-[var(--dim)]">{q.topicTip}</p>
+            <p className="mt-1 font-medium leading-relaxed">{q.explain}</p>
+            {q.mnemonic && (
+              <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
+                <span className="font-bold">记忆口诀：</span>
+                {q.mnemonic}
+              </p>
             )}
           </div>
-          {q.explain && (
-            <p className="mt-3 text-sm leading-relaxed text-[var(--dim)]">
-              <span className="font-bold">题库要点：</span>
-              {q.explain}
-            </p>
-          )}
 
         </section>
       )}
@@ -785,15 +813,24 @@ function ExamView(props: {
   onExit: () => void;
   onReview: (ids: string[]) => void;
   onRetry: () => void;
+  onTopicPractice: (topic: string) => void;
 }) {
-  const totalMinutes = props.subject === 1 ? 45 : 30; // 科一100题45分钟；科四50题30分钟
+  const rules = examRules(props.subject);
+  const totalMinutes = rules.minutes;
   const [index, setIndex] = useState(0);
-  const [answers, setAnswers] = useState<Record<string, string[]>>({});
+  const [selected, setSelected] = useState<Record<string, string[]>>({});
+  const [locked, setLocked] = useState<Record<string, { chosen: string; correct: boolean }>>({});
   const [secondsLeft, setSecondsLeft] = useState(totalMinutes * 60);
   const [confirmSubmit, setConfirmSubmit] = useState(false);
   const [showCard, setShowCard] = useState(false);
+  const [showFailModal, setShowFailModal] = useState(false);
+  const [failWarned, setFailWarned] = useState(false);
   const startedAt = useRef(Date.now());
   const submittedRef = useRef(false);
+  const lockedRef = useRef(locked);
+  lockedRef.current = locked;
+  const advanceTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const queryClient = useQueryClient();
 
   const currentId = props.ids[index] ?? "";
   const questionQuery = useQuery({
@@ -802,128 +839,155 @@ function ExamView(props: {
     enabled: Boolean(currentId),
   });
   const q = questionQuery.data?.question ?? null;
+  const currentLocked = locked[currentId];
+
+  // 预取下一题
+  useEffect(() => {
+    const nextId = props.ids[index + 1];
+    if (nextId) {
+      void queryClient.prefetchQuery({
+        queryKey: ["question", nextId],
+        queryFn: () => api.getQuestion({ id: nextId }),
+      });
+    }
+  }, [index, props.ids, queryClient]);
+
+  const stats = examLiveStats(
+    props.subject,
+    props.ids.filter((id) => locked[id]).map((id) => locked[id]!.correct),
+  );
+  const unanswered = props.ids.length - stats.answered;
 
   const submitExam = useMutation({
-    mutationFn: () =>
+    mutationFn: (snapshot: {
+      durationSec: number;
+      answers: Array<{ questionId: string; chosen: string }>;
+    }) =>
       api.submitExam({
         subject: props.subject,
-        durationSec: Math.round((Date.now() - startedAt.current) / 1000),
-        answers: props.ids.map((id) => ({
-          questionId: id,
-          chosen: (answers[id] ?? []).join(","),
-        })),
+        durationSec: snapshot.durationSec,
+        answers: snapshot.answers,
       }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["home"] }),
+    onError: () => {
+      submittedRef.current = false;
+    },
   });
 
   const doSubmit = () => {
     if (submittedRef.current) return;
     submittedRef.current = true;
-    submitExam.mutate();
+    if (advanceTimer.current) clearTimeout(advanceTimer.current);
+    setShowFailModal(false);
+    submitExam.mutate({
+      durationSec: Math.min(
+        totalMinutes * 60,
+        Math.round((Date.now() - startedAt.current) / 1000),
+      ),
+      answers: props.ids.map((id) => ({
+        questionId: id,
+        chosen: lockedRef.current[id]?.chosen ?? "",
+      })),
+    });
   };
+  const doSubmitRef = useRef(doSubmit);
+  doSubmitRef.current = doSubmit;
 
+  // 倒计时，超时自动交卷
   useEffect(() => {
     if (submitExam.data) return;
     const timer = setInterval(() => {
       setSecondsLeft((s) => {
         if (s <= 1) {
           clearInterval(timer);
-          doSubmit();
+          doSubmitRef.current();
           return 0;
         }
         return s - 1;
       });
     }, 1000);
     return () => clearInterval(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [submitExam.data]);
 
-  const answeredCount = props.ids.filter((id) => (answers[id] ?? []).length > 0).length;
-  const mm = String(Math.floor(secondsLeft / 60)).padStart(2, "0");
-  const ss = String(secondsLeft % 60).padStart(2, "0");
+  useEffect(
+    () => () => {
+      if (advanceTimer.current) clearTimeout(advanceTimer.current);
+    },
+    [],
+  );
 
-  const choose = (letter: string) => {
-    if (!q) return;
-    setAnswers((prev) => {
-      const cur = prev[currentId] ?? [];
-      const next =
-        q.qtype === "multiple"
-          ? cur.includes(letter)
-            ? cur.filter((l) => l !== letter)
-            : [...cur, letter].sort()
-          : [letter];
-      return { ...prev, [currentId]: next };
-    });
-    if (q.qtype !== "multiple" && index + 1 < props.ids.length) {
-      setTimeout(() => setIndex(index + 1), 250);
+  const lockAnswer = (chosenLetters: string[]) => {
+    if (!q || currentLocked) return;
+    const chosen = [...chosenLetters].sort().join(",");
+    const correct = chosen === q.answer.split(",").map((x) => x.trim()).sort().join(",");
+    const nextLocked = { ...locked, [currentId]: { chosen, correct } };
+    setLocked(nextLocked);
+    setSelected((prev) => ({ ...prev, [currentId]: chosenLetters }));
+    const nextStats = examLiveStats(
+      props.subject,
+      props.ids.filter((id) => nextLocked[id]).map((id) => nextLocked[id]!.correct),
+    );
+    if (nextStats.impossibleToPass && !failWarned) {
+      // 首次越过合格线：弹窗让用户选继续考完还是提前交卷，只弹这一次
+      setFailWarned(true);
+      setShowFailModal(true);
+      return;
+    }
+    if (correct && index + 1 < props.ids.length) {
+      // 答对短暂停留看反馈后自动下一题；答错停留看解析，手动下一题
+      if (advanceTimer.current) clearTimeout(advanceTimer.current);
+      advanceTimer.current = setTimeout(() => {
+        setIndex((i) => Math.min(i + 1, props.ids.length - 1));
+        window.scrollTo({ top: 0 });
+      }, 900);
     }
   };
 
+  const choose = (letter: string) => {
+    if (!q || currentLocked || showFailModal) return;
+    if (q.qtype === "multiple") {
+      setSelected((prev) => {
+        const cur = prev[currentId] ?? [];
+        const next = cur.includes(letter)
+          ? cur.filter((l) => l !== letter)
+          : [...cur, letter].sort();
+        return { ...prev, [currentId]: next };
+      });
+    } else {
+      lockAnswer([letter]);
+    }
+  };
+
+  const goTo = (i: number) => {
+    if (advanceTimer.current) clearTimeout(advanceTimer.current);
+    setIndex(Math.max(0, Math.min(i, props.ids.length - 1)));
+    setShowCard(false);
+    window.scrollTo({ top: 0 });
+  };
+
+  const requestSubmit = () => {
+    if (unanswered > 0 && !confirmSubmit) {
+      setConfirmSubmit(true);
+      return;
+    }
+    doSubmit();
+  };
+
   if (submitExam.data) {
-    const r = submitExam.data;
     return (
-      <div className="pt-8">
-        <div className="cel rounded-2xl bg-[var(--navy)] p-6 text-center text-white">
-          <p className="text-sm text-[#8fa6bd]">
-            {subjectName(props.subject)}模拟考试{totalMinutes}分钟卷
-          </p>
-          <p className="tnum mt-2 text-6xl font-black">
-            {r.score}
-            <span className="text-2xl font-bold text-[#8fa6bd]"> 分</span>
-          </p>
-          <p className={`mt-2 text-lg font-black ${r.passed ? "text-[var(--accent)]" : "text-[#ff8a8a]"}`}>
-            {r.passed ? "合格！这个状态去考场稳了" : "还没到 90 分，错题复盘完再战"}
-          </p>
-          <p className="tnum mt-1 text-sm text-[#b9cbdd]">
-            答对 {r.correct} / {r.total} 题
-          </p>
-          <div className="road-line mt-5" aria-hidden />
-        </div>
-
-        <section className="cel-sm mt-4 rounded-2xl bg-[var(--surface)] p-5">
-          <h2 className="font-black">按知识点看丢分</h2>
-          <ul className="mt-3 space-y-2.5">
-            {r.byTopic.map((t) => (
-              <li key={t.topic} className="flex items-center gap-3">
-                <span className="w-32 shrink-0 truncate text-sm font-medium">{t.topic}</span>
-                <span className="h-2 flex-1 overflow-hidden rounded-full bg-[var(--surface2)]">
-                  <span
-                    className="block h-full rounded-full"
-                    style={{
-                      width: `${t.total ? ((t.total - t.wrong) / t.total) * 100 : 100}%`,
-                      background: t.wrong === 0 ? "var(--accent)" : "var(--red)",
-                    }}
-                  />
-                </span>
-                <span className="tnum w-16 shrink-0 text-right text-sm text-[var(--dim)]">
-                  错 {t.wrong}/{t.total}
-                </span>
-              </li>
-            ))}
-          </ul>
-        </section>
-
-        <div className="mt-5 flex flex-col gap-3">
-          {r.wrongIds.length > 0 && (
-            <button
-              onClick={() => props.onReview(r.wrongIds)}
-              className="rounded-xl bg-[var(--accent)] py-3.5 font-black text-[var(--on-accent)]"
-            >
-              复盘这 {r.wrongIds.length} 道错题（带解析口诀）
-            </button>
-          )}
-          <button
-            onClick={props.onRetry}
-            className="flex items-center justify-center gap-2 rounded-xl bg-[var(--surface)] py-3.5 font-bold"
-          >
-            <RotateCcw size={18} /> 再考一套
-          </button>
-          <button onClick={props.onExit} className="py-2 font-bold text-[var(--dim)]">
-            回首页
-          </button>
-        </div>
-      </div>
+      <ExamResultView
+        subject={props.subject}
+        result={submitExam.data}
+        onExit={props.onExit}
+        onReview={props.onReview}
+        onRetry={props.onRetry}
+        onTopicPractice={props.onTopicPractice}
+      />
     );
   }
+
+  const mm = String(Math.floor(secondsLeft / 60)).padStart(2, "0");
+  const ss = String(secondsLeft % 60).padStart(2, "0");
 
   return (
     <div className="pt-4">
@@ -938,46 +1002,85 @@ function ExamView(props: {
         <div className="flex-1">
           <p className="font-black">
             {subjectName(props.subject)}模拟考试
-            <span className="tnum ml-2 text-sm font-normal text-[var(--dim)]">
-              已答 {answeredCount}/{props.ids.length}
-            </span>
+            {stats.impossibleToPass && (
+              <span className="ml-2 rounded-full bg-[var(--red)] px-2 py-0.5 text-xs font-bold text-white">
+                已低于合格线
+              </span>
+            )}
+          </p>
+          <p className="text-xs text-[var(--dim)]">
+            {rules.total} 题 · {totalMinutes} 分钟 · 每题 {rules.perQuestion} 分 · 满分{" "}
+            {rules.fullScore} · {rules.passScore} 分合格
           </p>
         </div>
         <span
           className={`tnum flex items-center gap-1 rounded-full px-3 py-1.5 font-black ${
-            secondsLeft < 300
-              ? "bg-[var(--red)] text-white"
-              : "bg-[var(--surface)]"
+            secondsLeft < 300 ? "bg-[var(--red)] text-white" : "bg-[var(--surface)]"
           }`}
         >
           <Timer size={16} /> {mm}:{ss}
         </span>
       </div>
 
+      {/* 实时扣分统计 */}
+      <section
+        aria-label="实时成绩"
+        className="cel-sm mt-3 grid grid-cols-4 gap-2 rounded-2xl bg-[var(--navy)] p-3 text-center text-white"
+      >
+        <div>
+          <p className="tnum text-xl font-black">
+            {stats.answered}
+            <span className="text-sm font-bold text-[#8fa6bd]">/{props.ids.length}</span>
+          </p>
+          <p className="text-xs text-[#8fa6bd]">已答题数</p>
+        </div>
+        <div>
+          <p className={`tnum text-xl font-black ${stats.wrong > 0 ? "text-[#ff8a8a]" : ""}`}>
+            {stats.wrong} 道
+          </p>
+          <p className="text-xs text-[#8fa6bd]">已答错</p>
+        </div>
+        <div>
+          <p className={`tnum text-xl font-black ${stats.deducted > 0 ? "text-[#ff8a8a]" : ""}`}>
+            -{stats.deducted} 分
+          </p>
+          <p className="text-xs text-[#8fa6bd]">已扣分</p>
+        </div>
+        <div>
+          <p
+            className={`tnum text-xl font-black ${
+              stats.impossibleToPass ? "text-[#ff8a8a]" : "text-[var(--accent)]"
+            }`}
+          >
+            {stats.currentScore} 分
+          </p>
+          <p className="text-xs text-[#8fa6bd]">当前得分</p>
+        </div>
+      </section>
+
       <button
         onClick={() => setShowCard(!showCard)}
         className="mt-3 w-full rounded-xl bg-[var(--surface)] py-2.5 text-sm font-bold"
       >
-        {showCard ? "收起答题卡" : `答题卡（未答 ${props.ids.length - answeredCount} 题）`}
+        {showCard ? "收起答题卡" : `答题卡（未答 ${unanswered} 题）`}
       </button>
       {showCard && (
         <div className="mt-2 grid grid-cols-8 gap-1.5 rounded-2xl bg-[var(--surface)] p-3 sm:grid-cols-10">
           {props.ids.map((id, i) => {
-            const done = (answers[id] ?? []).length > 0;
+            const state = locked[id];
             return (
               <button
                 key={id}
-                aria-label={`跳到第 ${i + 1} 题${done ? "（已答）" : "（未答）"}`}
-                onClick={() => {
-                  setIndex(i);
-                  setShowCard(false);
-                }}
+                aria-label={`跳到第 ${i + 1} 题${state ? (state.correct ? "（答对）" : "（答错）") : "（未答）"}`}
+                onClick={() => goTo(i)}
                 className={`tnum rounded-lg py-2 text-sm font-bold ${
                   i === index
                     ? "bg-[var(--blue)] text-white"
-                    : done
+                    : state?.correct
                       ? "bg-[var(--accent)]/25"
-                      : "bg-[var(--surface2)] text-[var(--dim)]"
+                      : state
+                        ? "bg-[var(--red)]/25 text-[var(--red)]"
+                        : "bg-[var(--surface2)] text-[var(--dim)]"
                 }`}
               >
                 {i + 1}
@@ -988,22 +1091,65 @@ function ExamView(props: {
       )}
 
       <p className="tnum mt-4 text-sm text-[var(--dim)]">
-        第 {index + 1} / {props.ids.length} 题
-        {q?.qtype === "multiple" ? " · 多选题，选完点下一题" : ""}
+        第 {index + 1} / {props.ids.length} 题 · 本题 {rules.perQuestion} 分
+        {q?.qtype === "multiple" ? " · 多选题，选完点确认" : ""}
+        {currentLocked ? " · 已作答，不能更改" : ""}
       </p>
       {questionQuery.isPending && <p className="py-16 text-center text-[var(--dim)]">备题中…</p>}
       {q && (
         <QuestionBody
           q={q}
-          selected={answers[currentId] ?? []}
-          revealed={false}
+          selected={
+            currentLocked ? currentLocked.chosen.split(",") : (selected[currentId] ?? [])
+          }
+          revealed={Boolean(currentLocked)}
+          correct={currentLocked?.correct}
           onChoose={choose}
         />
       )}
 
+      {q && q.qtype === "multiple" && !currentLocked && (
+        <button
+          onClick={() => lockAnswer(selected[currentId] ?? [])}
+          disabled={(selected[currentId] ?? []).length === 0}
+          className="mt-4 w-full rounded-xl bg-[var(--accent)] py-3.5 font-black text-[var(--on-accent)] disabled:opacity-50"
+        >
+          {(selected[currentId] ?? []).length === 0
+            ? "选好后点这里确认（多选）"
+            : `确认答案（已选 ${(selected[currentId] ?? []).join("")}）`}
+        </button>
+      )}
+
+      {q && currentLocked && (
+        <section className="cel-sm mt-4 rounded-2xl bg-[var(--surface)] p-5">
+          <p
+            className={`flex items-center gap-2 text-lg font-black ${
+              currentLocked.correct ? "text-[var(--accent)]" : "text-[var(--red)]"
+            }`}
+          >
+            {currentLocked.correct ? <Check size={22} /> : <X size={22} />}
+            {currentLocked.correct
+              ? `答对了，得 ${rules.perQuestion} 分`
+              : `答错了，扣 ${rules.perQuestion} 分，正确答案是 ${q.answer.replaceAll(",", "")}`}
+          </p>
+          <div className="mt-3 rounded-xl bg-[var(--yellow-bg)] px-4 py-3">
+            <p className="flex items-center gap-1.5 font-black text-[var(--yellow)]">
+              <Lightbulb size={18} /> 解析：为什么选这个答案
+            </p>
+            <p className="mt-1 font-medium leading-relaxed">{q.explain}</p>
+            {q.mnemonic && (
+              <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
+                <span className="font-bold">记忆口诀：</span>
+                {q.mnemonic}
+              </p>
+            )}
+          </div>
+        </section>
+      )}
+
       <div className="mt-5 flex gap-3">
         <button
-          onClick={() => setIndex(Math.max(0, index - 1))}
+          onClick={() => goTo(index - 1)}
           disabled={index === 0}
           className="rounded-xl bg-[var(--surface)] px-5 py-3.5 font-bold disabled:opacity-40"
         >
@@ -1011,38 +1157,38 @@ function ExamView(props: {
         </button>
         {index + 1 < props.ids.length ? (
           <button
-            onClick={() => setIndex(index + 1)}
+            onClick={() => goTo(index + 1)}
             className="flex-1 rounded-xl bg-[var(--navy)] py-3.5 font-black text-white"
           >
-            下一题
-          </button>
-        ) : confirmSubmit ? (
-          <button
-            onClick={doSubmit}
-            disabled={submitExam.isPending}
-            className="flex-1 rounded-xl bg-[var(--red)] py-3.5 font-black text-white disabled:opacity-60"
-          >
-            {submitExam.isPending
-              ? "交卷中…"
-              : `确认交卷（未答 ${props.ids.length - answeredCount} 题）`}
+            {currentLocked ? "下一题" : "跳过这题"}
           </button>
         ) : (
           <button
-            onClick={() => setConfirmSubmit(true)}
-            className="flex-1 rounded-xl bg-[var(--accent)] py-3.5 font-black text-[var(--on-accent)]"
+            onClick={requestSubmit}
+            disabled={submitExam.isPending}
+            className={`flex-1 rounded-xl py-3.5 font-black disabled:opacity-60 ${
+              confirmSubmit
+                ? "bg-[var(--red)] text-white"
+                : "bg-[var(--accent)] text-[var(--on-accent)]"
+            }`}
           >
-            交卷
+            {submitExam.isPending
+              ? "交卷中…"
+              : confirmSubmit
+                ? `确认交卷（未答 ${unanswered} 题，未答按答错扣分）`
+                : "交卷看评价"}
           </button>
         )}
       </div>
       {index + 1 < props.ids.length && (
         <button
-          onClick={() => (confirmSubmit ? doSubmit() : setConfirmSubmit(true))}
-          className="mt-3 w-full py-2 text-sm font-bold text-[var(--dim)]"
+          onClick={requestSubmit}
+          disabled={submitExam.isPending}
+          className="mt-3 w-full py-2 text-sm font-bold text-[var(--dim)] disabled:opacity-60"
         >
           {confirmSubmit
-            ? `确认提前交卷（未答 ${props.ids.length - answeredCount} 题）`
-            : "提前交卷"}
+            ? `确认提前交卷（未答 ${unanswered} 题，未答按答错扣分）`
+            : "提前交卷看评价"}
         </button>
       )}
       {submitExam.isError && (
@@ -1050,6 +1196,280 @@ function ExamView(props: {
           交卷失败，答案还在，点交卷重试。
         </p>
       )}
+
+      {/* 不合格提示：首次越过合格线时弹一次 */}
+      {showFailModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 px-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="不合格提示"
+        >
+          <div className="cel-sm w-full max-w-sm rounded-2xl bg-[var(--surface)] p-6 text-center">
+            <p className="text-xl font-black text-[var(--red)]">已达不到合格线了</p>
+            <p className="tnum mt-3 leading-relaxed">
+              已扣 {stats.deducted} 分，错了 {stats.wrong} 道，即使后面全对也达不到{" "}
+              {rules.passScore} 分合格线。
+            </p>
+            <p className="mt-2 text-sm text-[var(--dim)]">
+              别气馁，考完能看到完整评价和薄弱知识点；也可以提前交卷，复盘完再战。
+            </p>
+            <div className="mt-5 flex flex-col gap-3">
+              <button
+                onClick={() => setShowFailModal(false)}
+                className="rounded-xl bg-[var(--accent)] py-3.5 font-black text-[var(--on-accent)]"
+              >
+                继续考完
+              </button>
+              <button
+                onClick={doSubmit}
+                disabled={submitExam.isPending}
+                className="rounded-xl bg-[var(--navy)] py-3.5 font-black text-white disabled:opacity-60"
+              >
+                提前交卷看评价
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ---------------- 考试评价页 ----------------
+function ExamResultView(props: {
+  subject: number;
+  result: ExamResult;
+  onExit: () => void;
+  onReview: (ids: string[]) => void;
+  onRetry: () => void;
+  onTopicPractice: (topic: string) => void;
+}) {
+  const r = props.result;
+  const rules = examRules(props.subject);
+  const grade = examGrade(props.subject, r.score);
+  const weakTopics = r.byTopic.filter((t) => t.wrong > 0).slice(0, 5);
+  const [expandedId, setExpandedId] = useState<string | null>(null);
+
+  return (
+    <div className="pt-8">
+      <div className="cel rounded-2xl bg-[var(--navy)] p-6 text-center text-white">
+        <p className="text-sm text-[#8fa6bd]">
+          {subjectName(props.subject)}模拟考试 · {rules.total} 题 · 每题 {rules.perQuestion} 分
+        </p>
+        <p className="tnum mt-2 text-6xl font-black">
+          {r.score}
+          <span className="text-2xl font-bold text-[#8fa6bd]"> / {rules.fullScore} 分</span>
+        </p>
+        <p
+          className={`mt-2 text-lg font-black ${r.passed ? "text-[var(--accent)]" : "text-[#ff8a8a]"}`}
+        >
+          {r.passed ? "✓ 合格" : "✗ 不合格"} · {grade.title}
+        </p>
+        <p className="mx-auto mt-2 max-w-md text-sm leading-relaxed text-[#b9cbdd]">
+          {grade.message}
+        </p>
+        <div className="tnum mt-4 grid grid-cols-4 gap-2 text-center">
+          <div className="rounded-xl bg-white/10 px-1 py-2.5">
+            <p className="text-lg font-black">{r.correct} 道</p>
+            <p className="text-xs text-[#8fa6bd]">答对</p>
+          </div>
+          <div className="rounded-xl bg-white/10 px-1 py-2.5">
+            <p className="text-lg font-black">{r.wrong} 道</p>
+            <p className="text-xs text-[#8fa6bd]">答错</p>
+          </div>
+          <div className="rounded-xl bg-white/10 px-1 py-2.5">
+            <p className="text-lg font-black">-{r.deducted} 分</p>
+            <p className="text-xs text-[#8fa6bd]">共扣分</p>
+          </div>
+          <div className="rounded-xl bg-white/10 px-1 py-2.5">
+            <p className="text-lg font-black">{formatDuration(r.durationSec)}</p>
+            <p className="text-xs text-[#8fa6bd]">用时</p>
+          </div>
+        </div>
+        <div className="road-line mt-5" aria-hidden />
+      </div>
+
+      {/* 不足分析 */}
+      <section className="cel-sm mt-4 rounded-2xl bg-[var(--surface)] p-5">
+        <h2 className="flex items-center gap-2 font-black">
+          <Crosshair size={20} className="text-[var(--red)]" />
+          不足分析：本场薄弱知识点
+        </h2>
+        {weakTopics.length === 0 ? (
+          <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
+            本场没有错题，各个知识点都掌握得很好，继续保持这个状态！
+          </p>
+        ) : (
+          <>
+            <ul className="mt-3 space-y-3">
+              {weakTopics.map((t) => (
+                <li key={t.topic}>
+                  <div className="flex items-baseline justify-between gap-2">
+                    <span className="font-bold">{t.topic}</span>
+                    <span className="tnum text-sm text-[var(--dim)]">
+                      错 {t.wrong}/{t.total} 道 · 正确率 {t.accuracy}% · 扣 {t.deducted} 分
+                    </span>
+                  </div>
+                  <div className="mt-1 h-2 overflow-hidden rounded-full bg-[var(--surface2)]">
+                    <div
+                      className="h-full rounded-full"
+                      style={{
+                        width: `${t.accuracy}%`,
+                        background:
+                          t.accuracy >= 90
+                            ? "var(--accent)"
+                            : t.accuracy >= 70
+                              ? "var(--yellow)"
+                              : "var(--red)",
+                      }}
+                    />
+                  </div>
+                  <p className="mt-1 text-sm text-[var(--dim)]">
+                    建议：先刷高频核心里的「{t.topic}」，再去错题本把这类错题攻克到连对两次。
+                    <button
+                      onClick={() => props.onTopicPractice(t.topic)}
+                      className="ml-1 font-bold text-[var(--blue)] underline"
+                    >
+                      专项刷这类题
+                    </button>
+                  </p>
+                </li>
+              ))}
+            </ul>
+            <p className="mt-3 text-sm leading-relaxed text-[var(--dim)]">
+              复习顺序建议：先复盘下面 {r.wrong} 道本场错题，再专项补最弱的知识点，最后再考一套验证。
+            </p>
+          </>
+        )}
+      </section>
+
+      {/* 本场错题清单 */}
+      {r.wrongDetails.length > 0 && (
+        <section className="cel-sm mt-4 rounded-2xl bg-[var(--surface)] p-5">
+          <h2 className="flex items-center gap-2 font-black">
+            <BookX size={20} className="text-[var(--red)]" />
+            本场错题（{r.wrongDetails.length} 道）
+          </h2>
+          <ul className="mt-3 space-y-3">
+            {r.wrongDetails.map((w, i) => {
+              const expanded = expandedId === w.id;
+              const answerSet = w.answer.split(",").map((x) => x.trim());
+              const chosenSet = w.chosen ? w.chosen.split(",").map((x) => x.trim()) : [];
+              return (
+                <li key={w.id} className="rounded-xl bg-[var(--surface2)] p-4">
+                  <button
+                    onClick={() => setExpandedId(expanded ? null : w.id)}
+                    aria-expanded={expanded}
+                    className="w-full text-left"
+                  >
+                    <span className="flex items-start gap-2">
+                      <span className="tnum shrink-0 font-black text-[var(--red)]">{i + 1}.</span>
+                      <span className="min-w-0 flex-1 leading-relaxed">{w.question}</span>
+                      <ChevronRight
+                        size={18}
+                        className={`mt-0.5 shrink-0 text-[var(--dim)] transition ${expanded ? "rotate-90" : ""}`}
+                      />
+                    </span>
+                    <span className="tnum mt-1 block pl-6 text-sm text-[var(--dim)]">
+                      {w.topic} · {qtypeName(w.qtype)} · 你选{" "}
+                      {chosenSet.length ? chosenSet.join("") : "未答"} · 正确{" "}
+                      {answerSet.join("")} · 扣 {r.perQuestion} 分
+                    </span>
+                  </button>
+                  {expanded && (
+                    <div className="mt-3 pl-6">
+                      {w.imageUrl && (
+                        <img
+                          src={w.imageUrl}
+                          alt="题目配图（交通标志或路况示意）"
+                          className="mb-3 max-h-56 w-full rounded-xl bg-white object-contain"
+                        />
+                      )}
+                      <ul className="space-y-1.5">
+                        {w.options.map((option, oi) => {
+                          const letter = LETTERS[oi] ?? String(oi);
+                          const isAnswer = answerSet.includes(letter);
+                          const isChosen = chosenSet.includes(letter);
+                          return (
+                            <li
+                              key={letter}
+                              className={`rounded-lg px-3 py-2 text-sm leading-relaxed ${
+                                isAnswer
+                                  ? "bg-[var(--accent)]/15 font-bold"
+                                  : isChosen
+                                    ? "bg-[var(--red)]/10"
+                                    : ""
+                              }`}
+                            >
+                              {letter}. {option}
+                              {isAnswer ? " ✓ 正确答案" : isChosen ? " ✗ 你选的" : ""}
+                            </li>
+                          );
+                        })}
+                      </ul>
+                      <div className="mt-3 rounded-xl bg-[var(--yellow-bg)] px-4 py-3">
+                        <p className="flex items-center gap-1.5 font-black text-[var(--yellow)]">
+                          <Lightbulb size={18} /> 解析
+                        </p>
+                        <p className="mt-1 text-sm font-medium leading-relaxed">{w.explain}</p>
+                        {w.mnemonic && (
+                          <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
+                            <span className="font-bold">记忆口诀：</span>
+                            {w.mnemonic}
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      )}
+
+      {/* 操作按钮 */}
+      <div className="mt-5 flex flex-col gap-3 pb-6">
+        {!r.passed ? (
+          <>
+            <button
+              onClick={props.onRetry}
+              className="flex items-center justify-center gap-2 rounded-xl bg-[var(--accent)] py-4 text-lg font-black text-[var(--on-accent)]"
+            >
+              <RotateCcw size={20} /> 再考一套
+            </button>
+            {r.wrongIds.length > 0 && (
+              <button
+                onClick={() => props.onReview(r.wrongIds)}
+                className="rounded-xl bg-[var(--navy)] py-4 text-lg font-black text-white"
+              >
+                复习本场 {r.wrongIds.length} 道错题
+              </button>
+            )}
+          </>
+        ) : (
+          <>
+            {r.wrongIds.length > 0 && (
+              <button
+                onClick={() => props.onReview(r.wrongIds)}
+                className="rounded-xl bg-[var(--accent)] py-4 text-lg font-black text-[var(--on-accent)]"
+              >
+                复习本场 {r.wrongIds.length} 道错题
+              </button>
+            )}
+            <button
+              onClick={props.onRetry}
+              className="flex items-center justify-center gap-2 rounded-xl bg-[var(--surface)] py-3.5 font-bold"
+            >
+              <RotateCcw size={18} /> 再考一套
+            </button>
+          </>
+        )}
+        <button onClick={props.onExit} className="py-2 font-bold text-[var(--dim)]">
+          回首页
+        </button>
+      </div>
     </div>
   );
 }

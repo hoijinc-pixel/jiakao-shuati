@@ -2,6 +2,8 @@
 // 进度和错题存 localStorage（每个访客在自己的浏览器里，天然独立）。
 // 题库是静态 JSON：data/meta.json（首页先加载，很小）+ data/bank-1.json / bank-4.json（按科目懒加载）。
 // 所有路径都是相对路径，部署在 github.io/<仓库名>/ 子路径或自定义域名根目录都能用。
+import { examRules, examTopicStats, type TopicExamStat } from "./examLogic";
+
 export interface TopicStat {
   topic: string;
   attempts: number;
@@ -30,7 +32,18 @@ export interface Home {
     score: number;
     total: number;
     correct: number;
+    wrong: number;
+    deducted: number;
+    durationSec: number;
     createdAt: string;
+  }>;
+  examBest: Array<{
+    subject: number;
+    best: number;
+    count: number;
+    lastScore: number;
+    lastWrong: number;
+    lastAt: string;
   }>;
   topics: Array<{ topic: string; subject: number; total: number }>;
 }
@@ -48,6 +61,33 @@ export interface Question {
   imageUrl: string | null;
   mnemonic: string;
   topicTip: string;
+}
+
+export interface ExamWrongDetail {
+  id: string;
+  topic: string;
+  qtype: string;
+  question: string;
+  options: string[];
+  answer: string;
+  chosen: string;
+  explain: string;
+  mnemonic: string;
+  imageUrl: string | null;
+}
+
+export interface ExamResult {
+  score: number;
+  total: number;
+  correct: number;
+  wrong: number;
+  deducted: number;
+  perQuestion: number;
+  durationSec: number;
+  passed: boolean;
+  wrongIds: string[];
+  wrongDetails: ExamWrongDetail[];
+  byTopic: TopicExamStat[];
 }
 
 interface BankQuestion {
@@ -100,6 +140,9 @@ interface Progress {
     subject: number;
     total: number;
     correct: number;
+    // 旧版本记录没有 wrong/deducted，读取时按 total-correct 推导，兼容老数据
+    wrong?: number;
+    deducted?: number;
     score: number;
     durationSec: number;
     createdAt: number;
@@ -281,6 +324,8 @@ export const api = {
       .filter((s) => s.attempts >= 3)
       .sort((a, b) => a.accuracy - b.accuracy || b.wrongItems - a.wrongItems)
       .slice(0, 5);
+    const examWrong = (e: Progress["exams"][number]) =>
+      e.wrong ?? Math.max(0, e.total - e.correct);
     const recentExams = [...user.exams]
       .slice(-5)
       .reverse()
@@ -289,13 +334,32 @@ export const api = {
         score: e.score,
         total: e.total,
         correct: e.correct,
+        wrong: examWrong(e),
+        deducted: e.deducted ?? examWrong(e) * examRules(e.subject).perQuestion,
+        durationSec: e.durationSec || 0,
         createdAt: new Date(e.createdAt).toISOString(),
       }));
+    const examBest = [1, 4]
+      .map((subject) => {
+        const list = user.exams.filter((e) => e.subject === subject);
+        if (list.length === 0) return null;
+        const last = list[list.length - 1]!;
+        return {
+          subject,
+          best: Math.max(...list.map((e) => e.score)),
+          count: list.length,
+          lastScore: last.score,
+          lastWrong: examWrong(last),
+          lastAt: new Date(last.createdAt).toISOString(),
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null);
     return {
       seeded: meta.subjects.every((s) => s.total > 0),
       subjects,
       weakTopics,
       recentExams,
+      examBest,
       topics: meta.topics,
     };
   },
@@ -398,39 +462,54 @@ export const api = {
     subject: number;
     durationSec: number;
     answers: Array<{ questionId: string; chosen: string }>;
-  }) {
+  }): Promise<ExamResult> {
     await loadBank(Number(args.subject));
     const user = loadProgress();
     const subject = Number(args.subject);
-    const perQuestion = subject === 1 ? 1 : 2;
+    const { perQuestion } = examRules(subject);
     let correctCount = 0;
     const wrongIds: string[] = [];
-    const topicMap = new Map<string, { topic: string; total: number; wrong: number }>();
+    const wrongDetails: ExamWrongDetail[] = [];
+    const topicItems: Array<{ topic: string; correct: boolean }> = [];
     for (const ans of args.answers ?? []) {
       const row = byId.get(ans.questionId);
       if (!row) continue;
-      const entry = topicMap.get(row.topic) ?? { topic: row.topic, total: 0, wrong: 0 };
-      entry.total += 1;
-      if (!ans.chosen) {
-        entry.wrong += 1;
-        wrongIds.push(row.id);
-        recordAnswer(user, row, "—", "exam");
-      } else if (recordAnswer(user, row, String(ans.chosen), "exam")) {
+      // 未答题按答错扣分（正规考试未答不得分），同样进错题本
+      const correct = ans.chosen
+        ? recordAnswer(user, row, String(ans.chosen), "exam")
+        : recordAnswer(user, row, "—", "exam");
+      topicItems.push({ topic: row.topic, correct });
+      if (correct) {
         correctCount += 1;
       } else {
-        entry.wrong += 1;
         wrongIds.push(row.id);
+        wrongDetails.push({
+          id: row.id,
+          topic: row.topic,
+          qtype: row.qtype,
+          question: row.question,
+          options: row.options,
+          answer: row.answer,
+          chosen: ans.chosen || "",
+          explain: row.explain,
+          mnemonic: row.mnemonic,
+          imageUrl: row.image ? `images/${row.image}` : null,
+        });
       }
-      topicMap.set(row.topic, entry);
     }
-    const total = (args.answers ?? []).length;
+    const total = topicItems.length;
+    const wrong = total - correctCount;
+    const deducted = wrong * perQuestion;
     const score = correctCount * perQuestion;
+    const durationSec = Math.max(0, Number(args.durationSec) || 0);
     user.exams.push({
       subject,
       total,
       correct: correctCount,
+      wrong,
+      deducted,
       score,
-      durationSec: Number(args.durationSec) || 0,
+      durationSec,
       createdAt: Date.now(),
     });
     saveProgress();
@@ -438,9 +517,14 @@ export const api = {
       score,
       total,
       correct: correctCount,
-      passed: score >= 90,
+      wrong,
+      deducted,
+      perQuestion,
+      durationSec,
+      passed: score >= examRules(subject).passScore,
       wrongIds,
-      byTopic: [...topicMap.values()].sort((a, b) => b.wrong - a.wrong),
+      wrongDetails,
+      byTopic: examTopicStats(subject, topicItems),
     };
   },
 
