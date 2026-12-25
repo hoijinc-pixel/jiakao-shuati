@@ -181,7 +181,7 @@ function HomeView(props: {
         <div className="px-5 pt-5">
           <div className="flex items-center gap-2 text-sm text-[#8fa6bd]">
             <Flag size={16} className="text-[var(--yellow)]" />
-            C1 / C2 理论备考
+            小猪学车顶呱呱 · C1/C2 理论备考
           </div>
           <h1 className="mt-2 text-3xl font-black leading-tight">
             先刷高频，
